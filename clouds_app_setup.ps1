@@ -1228,12 +1228,12 @@ function Invoke-Dql([string]$Query, [string]$HostName, [string]$Token) {
     $hostName = $HostName -replace '^https://','' -replace '/$',''
     $headers = @{ Authorization = "Bearer $Token"; "Content-Type" = "application/json"; "dt-client-context" = "azure-onboarding-validation" }
     $body = @{ query=$Query; requestTimeoutMilliseconds=30000; fetchTimeoutSeconds=60 } | ConvertTo-Json
-    $response = Invoke-RestMethod -Method Post -Uri "https://$hostName/platform/storage/query/v1/query:execute" -Headers $headers -Body $body
+    $response = Invoke-RestMethod -Method Post -Uri "https://$hostName/platform/storage/query/v1/query:execute" -Headers $headers -Body $body -TimeoutSec 90
     if ($response.state -eq "SUCCEEDED") { return $response }
     if (-not $response.requestToken) { throw "DQL execution returned neither results nor a request token." }
     for ($i=0; $i -lt 30; $i++) {
         Start-Sleep 5
-        $poll = Invoke-RestMethod -Method Get -Uri "https://$hostName/platform/storage/query/v1/query:poll?request-token=$($response.requestToken)" -Headers $headers
+        $poll = Invoke-RestMethod -Method Get -Uri "https://$hostName/platform/storage/query/v1/query:poll?request-token=$($response.requestToken)" -Headers $headers -TimeoutSec 60
         if ($poll.state -eq "SUCCEEDED") { return $poll }
         if ($poll.state -eq "FAILED") { throw "DQL query failed: $($poll.error)" }
     }
@@ -1248,19 +1248,27 @@ function Wait-DqlRecords {
         [Parameter(Mandatory)][string]$Query,
         [Parameter(Mandatory)][string]$HostName,
         [Parameter(Mandatory)][string]$Token,
-        [Parameter(Mandatory)][datetime]$Deadline
+        [Parameter(Mandatory)][datetime]$Deadline,
+        [string]$Label = "Dynatrace query"
     )
 
     $count = 0
     $lastError = $null
+    $attempt = 0
+    Write-Host "Waiting for: $Label (polling Grail every 30s, until $($Deadline.ToString('HH:mm:ss')))" -ForegroundColor Cyan
     do {
+        $attempt++
         try {
             $response = Invoke-Dql $Query $HostName $Token
             $count = @($response.result.records).Count
             $lastError = $null
+            Write-Host "  attempt ${attempt}: $count record(s)" -ForegroundColor DarkGray
             if ($count -gt 0) { break }
         }
-        catch { $lastError = $_.Exception.Message }
+        catch {
+            $lastError = $_.Exception.Message
+            Write-Host "  attempt ${attempt}: error - $lastError" -ForegroundColor Yellow
+        }
         if ((Get-Date) -lt $Deadline) { Start-Sleep -Seconds 30 }
     } while ((Get-Date) -lt $Deadline)
 
@@ -2413,17 +2421,17 @@ else {
         $dynatraceDeadline = if ($deadline -gt $minimumDynatraceDeadline) { $deadline } else { $minimumDynatraceDeadline }
 
         $logDql = "fetch logs, from: now()-30m | filter contains(toString(content), `"$validationId`") or contains(toString(azure.subscription.id), `"$SubscriptionId`") | limit 10"
-        $logResult = Wait-DqlRecords -Query $logDql -HostName $DynatraceEnvironmentHost -Token $token -Deadline $dynatraceDeadline
+        $logResult = Wait-DqlRecords -Query $logDql -HostName $DynatraceEnvironmentHost -Token $token -Deadline $dynatraceDeadline -Label "Azure logs in Grail"
         $logDetail = if ($logResult.Error) { "records=$($logResult.Count); last error: $($logResult.Error)" } else { "records=$($logResult.Count)" }
         Add-ValidationCheck -Name "Dynatrace received Azure logs" -Status $(if ($logResult.Count -gt 0) { "PASS" } else { "FAIL" }) -Detail $logDetail
 
         $eventDql = "fetch events, from: now()-30m | filter dt.da.source == `"azure-event-ingest`" | limit 10"
-        $eventResult = Wait-DqlRecords -Query $eventDql -HostName $DynatraceEnvironmentHost -Token $token -Deadline $dynatraceDeadline
+        $eventResult = Wait-DqlRecords -Query $eventDql -HostName $DynatraceEnvironmentHost -Token $token -Deadline $dynatraceDeadline -Label "Azure events in Grail"
         $eventDetail = if ($eventResult.Error) { "records=$($eventResult.Count); last error: $($eventResult.Error)" } else { "records=$($eventResult.Count)" }
         Add-ValidationCheck -Name "Dynatrace received Azure events" -Status $(if ($eventResult.Count -gt 0) { "PASS" } else { "FAIL" }) -Detail $eventDetail
 
         if ($MetricVerificationDql) {
-            $metricDqlResult = Wait-DqlRecords -Query $MetricVerificationDql -HostName $DynatraceEnvironmentHost -Token $token -Deadline $dynatraceDeadline
+            $metricDqlResult = Wait-DqlRecords -Query $MetricVerificationDql -HostName $DynatraceEnvironmentHost -Token $token -Deadline $dynatraceDeadline -Label "metric verification query"
             $metricDqlDetail = if ($metricDqlResult.Error) { "records=$($metricDqlResult.Count); last error: $($metricDqlResult.Error)" } else { "records=$($metricDqlResult.Count)" }
             Add-ValidationCheck -Name "Dynatrace metric verification query" -Status $(if ($metricDqlResult.Count -gt 0) { "PASS" } else { "FAIL" }) -Detail $metricDqlDetail
         }
