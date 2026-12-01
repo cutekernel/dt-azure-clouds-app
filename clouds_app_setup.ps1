@@ -1484,6 +1484,25 @@ if ($Operation -eq "Delete") {
     $subscriptionToken = $SubscriptionId.Replace("-", "").Substring(0, 8).ToLowerInvariant()
     $legacyAppNamePattern = '^dynatrace-{0}-{1}(-\d+)?$' -f [regex]::Escape($EnvironmentId.ToLowerInvariant()), [regex]::Escape($subscriptionToken)
 
+    # Also catch Monitoring Reader assignments left by earlier failed runs that
+    # never reached the ARM deployment or Data Receiver stage.
+    $allSubscriptionMonitoringReader = @(
+        Invoke-Az @(
+            "role", "assignment", "list",
+            "--role", "Monitoring Reader",
+            "--scope", $subscriptionScope,
+            "--query", "[?scope=='$subscriptionScope'].principalId",
+            "-o", "json"
+        ) -Json -AllowEmpty -SoftFail | Where-Object { $_ }
+    )
+    foreach ($subPrincipalId in $allSubscriptionMonitoringReader) {
+        if ($handledPrincipals.Contains([string]$subPrincipalId) -or $legacyPrincipalIds.Contains([string]$subPrincipalId)) { continue }
+        $candidateName = Invoke-Az @("ad", "sp", "show", "--id", [string]$subPrincipalId, "--query", "displayName", "-o", "tsv") -AllowEmpty -SoftFail
+        if ($candidateName -and ($candidateName -imatch $legacyAppNamePattern)) {
+            [void]$legacyPrincipalIds.Add([string]$subPrincipalId)
+        }
+    }
+
     foreach ($legacyPrincipalId in $legacyPrincipalIds) {
         if ($handledPrincipals.Contains($legacyPrincipalId)) { continue }
         $legacyAssignments = @(
@@ -1602,6 +1621,24 @@ if ($Operation -eq "Delete") {
     if ($deletionPlan.Count -eq 0) {
         Write-Host ""
         Write-Host "Nothing owned by environment '$EnvironmentId' was found in this subscription." -ForegroundColor Green
+        # Check whether this environment exists in another accessible subscription so the user knows immediately.
+        $otherSubs = @(
+            Invoke-Az @("account", "list", "--query", "[?id!='$SubscriptionId'].{Name:name,Id:id}", "-o", "json") -Json -AllowEmpty -SoftFail | Where-Object { $_ }
+        )
+        $foundElsewhere = [System.Collections.Generic.List[string]]::new()
+        foreach ($otherSub in $otherSubs) {
+            $otherRgs = @(
+                Invoke-Az @("group", "list", "--subscription", $otherSub.Id, "--query", "[?starts_with(name, '$resourceGroupPrefix')].name", "-o", "json") -Json -AllowEmpty -SoftFail | Where-Object { $_ }
+            )
+            if ($otherRgs.Count -gt 0) {
+                $foundElsewhere.Add("$($otherSub.Name) ($($otherSub.Id)): $($otherRgs -join ', ')")
+            }
+        }
+        if ($foundElsewhere.Count -gt 0) {
+            Write-Host "Note: environment '$EnvironmentId' WAS found in another subscription:" -ForegroundColor Yellow
+            foreach ($hit in $foundElsewhere) { Write-Host "  - $hit" -ForegroundColor Yellow }
+            Write-Host "Rerun Delete and select that subscription if you meant to remove it there." -ForegroundColor Yellow
+        }
     }
     else {
         $itemNumber = 0
@@ -2282,7 +2319,14 @@ else {
     if ($MetricTestResourceId -and $MetricTestName) {
         try {
             $metric = Invoke-Az @("monitor","metrics","list","--resource",$MetricTestResourceId,"--metric",$MetricTestName,"--offset","30m","-o","json") -Json
-            $pointCount = @($metric.value.timeseries.data | Where-Object { $null -ne $_.average -or $null -ne $_.total -or $null -ne $_.maximum }).Count
+            $pointCount = 0
+            foreach ($v in @($metric.value)) {
+                foreach ($ts in @($v.timeseries)) {
+                    foreach ($dp in @($ts.data)) {
+                        if ($null -ne $dp.average -or $null -ne $dp.total -or $null -ne $dp.maximum) { $pointCount++ }
+                    }
+                }
+            }
             $metricStatus = if ($pointCount -gt 0) { "PASS" } else { "FAIL" }
             Add-ValidationCheck -Name "Direct Azure Monitor metric '$MetricTestName'" -Status $metricStatus -Detail "datapoints=$pointCount"
         }
