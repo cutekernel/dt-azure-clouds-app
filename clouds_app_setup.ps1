@@ -329,6 +329,10 @@ function Invoke-Az {
             $operationRecord.Error = $_.Exception.Message
         }
         if ($SoftFail) {
+            # Callers treat a failure as "no result", so return $null. The error text is
+            # kept aside for the caller that needs to tell an already-deleted resource
+            # apart from a real failure.
+            $script:LastAzSoftFail = $text
             Save-DeploymentReport
             return $null
         }
@@ -1746,11 +1750,22 @@ if ($Operation -eq "Delete") {
         ) -AllowEmpty | Out-Null
     }
     foreach ($diagnosticEntry in $resourceDiagnosticEntries) {
-        Invoke-Az @(
+        # The setting's parent resource can disappear between discovery and deletion
+        # (for example an Event Grid system topic that Azure removes on its own). The
+        # setting is then already gone, so a 404 is the result we wanted.
+        $script:LastAzSoftFail = $null
+        $deleteResult = Invoke-Az @(
             "rest", "--method", "delete",
             "--url", "$($diagnosticEntry.ResourceId)/providers/Microsoft.Insights/diagnosticSettings/$($diagnosticEntry.Name)?api-version=2021-05-01-preview",
             "-o", "none"
-        ) -AllowEmpty | Out-Null
+        ) -AllowEmpty -SoftFail
+        if ($null -eq $deleteResult -and $script:LastAzSoftFail -match 'ResourceNotFound') {
+            Write-Host "[OK] Diagnostic setting '$($diagnosticEntry.Name)' was already gone: $($diagnosticEntry.ResourceId)" -ForegroundColor Green
+            continue
+        }
+        if ($null -eq $deleteResult -and $script:LastAzSoftFail) {
+            throw "Failed to delete diagnostic setting '$($diagnosticEntry.Name)' on $($diagnosticEntry.ResourceId): $($script:LastAzSoftFail)"
+        }
     }
 
     foreach ($assignment in $monitoringReaderToRemove) {
