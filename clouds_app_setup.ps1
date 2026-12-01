@@ -2119,17 +2119,20 @@ $infra = for ($i=0; $i -lt $Locations.Count; $i++) {
     $location = $Locations[$i]
     $rg = "rg-dt-$EnvironmentId-$location"
     $nsName = $namespaces[$i]
+    $rgObj = Invoke-Az @("group","show","-n",$rg,"-o","json") -Json
     $ns = Invoke-Az @("eventhubs","namespace","show","-g",$rg,"-n",$nsName,"-o","json") -Json
     $logs = Invoke-Az @("eventhubs","eventhub","show","-g",$rg,"--namespace-name",$nsName,"-n","dt-logs-evh","-o","json") -Json
     $events = Invoke-Az @("eventhubs","eventhub","show","-g",$rg,"--namespace-name",$nsName,"-n","dt-events-evh","-o","json") -Json
     $rgId = "/subscriptions/$SubscriptionId/resourceGroups/$rg"
     $role = Invoke-Az @("role","assignment","list","--assignee-object-id",$objectId,"--scope",$rgId,"--role","Azure Event Hubs Data Receiver","--query","[0].id","-o","tsv") -AllowEmpty
+    $rgEnvTag = if ($rgObj.tags -and $rgObj.tags.PSObject.Properties["dt-environment"]) { $rgObj.tags.'dt-environment' } else { $null }
+    $nsEnvTag = if ($ns.tags -and $ns.tags.PSObject.Properties["dt-environment"]) { $ns.tags.'dt-environment' } else { $null }
     [pscustomobject]@{
         Location=$location; ResourceGroup=$rg; Namespace=$nsName; NamespaceId=$ns.id
         LogsHub=$logs.name; EventsHub=$events.name
-        ManagedBy=$ns.tags.'managed-by'; ConfigId=$ns.tags.'dt-log-ingest-activated'
+        ManagedBy=$ns.tags.'managed-by'; ConfigId=$ns.tags.'dt-log-ingest-activated'; EnvironmentTag=$nsEnvTag
         DataReceiverRole=[bool]$role
-        Valid=($ns.provisioningState -eq "Succeeded" -and $logs.name -eq "dt-logs-evh" -and $events.name -eq "dt-events-evh" -and $ns.tags.'managed-by' -eq "dynatrace" -and $ns.tags.'dt-log-ingest-activated' -eq $MonitoringConfigurationId -and [bool]$role)
+        Valid=($ns.provisioningState -eq "Succeeded" -and $logs.name -eq "dt-logs-evh" -and $events.name -eq "dt-events-evh" -and $ns.tags.'managed-by' -eq "dynatrace" -and $ns.tags.'dt-log-ingest-activated' -eq $MonitoringConfigurationId -and $rgEnvTag -eq $EnvironmentId -and $nsEnvTag -eq $EnvironmentId -and [bool]$role)
     }
 }
 $infra | Format-Table Location,Namespace,LogsHub,EventsHub,DataReceiverRole,Valid -AutoSize
@@ -2186,6 +2189,7 @@ if (-not $SkipProducerConfiguration) {
         "--endpoint-type", "eventhub",
         "--endpoint", $hubId,
         "--event-delivery-schema", "cloudeventschemav1_0",
+        "--labels", "dt-environment=$EnvironmentId", "managed-by=dynatrace",
         "-o", "none"
     ) -AllowEmpty | Out-Null
 

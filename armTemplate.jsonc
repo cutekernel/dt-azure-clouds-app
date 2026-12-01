@@ -117,7 +117,7 @@
       "apiVersion": "2021-04-01",
       "name": "[format('rg-dt-{0}-{1}', parameters('dtTenantId'), parameters('locations')[copyIndex()])]",
       "location": "[parameters('locations')[copyIndex()]]",
-      "tags": "[if(contains(parameters('tags'), 'Microsoft.Resources/resourceGroups'), union(parameters('tags')['Microsoft.Resources/resourceGroups'], createObject('managed-by', 'dynatrace')), union(parameters('tags'), createObject('managed-by', 'dynatrace')))]"
+      "tags": "[if(contains(parameters('tags'), 'Microsoft.Resources/resourceGroups'), union(parameters('tags')['Microsoft.Resources/resourceGroups'], createObject('managed-by', 'dynatrace', 'dt-environment', parameters('dtTenantId'))), union(parameters('tags'), createObject('managed-by', 'dynatrace', 'dt-environment', parameters('dtTenantId'))))]"
     },
     {
       "copy": {
@@ -168,7 +168,7 @@
                 "isAutoInflateEnabled": "[parameters('isAutoInflateEnabled')]",
                 "maximumThroughputUnits": "[if(parameters('isAutoInflateEnabled'), parameters('maximumThroughputUnits'), null())]"
               },
-              "tags": "[if(contains(parameters('tags'), 'Microsoft.EventHub/namespaces'), union(parameters('tags')['Microsoft.EventHub/namespaces'], createObject('dt-log-ingest-activated', parameters('dtConfigId'), 'managed-by', 'dynatrace')), union(parameters('tags'), createObject('dt-log-ingest-activated', parameters('dtConfigId'), 'managed-by', 'dynatrace')))]"
+              "tags": "[if(contains(parameters('tags'), 'Microsoft.EventHub/namespaces'), union(parameters('tags')['Microsoft.EventHub/namespaces'], createObject('dt-log-ingest-activated', parameters('dtConfigId'), 'managed-by', 'dynatrace', 'dt-environment', parameters('dtTenantId'))), union(parameters('tags'), createObject('dt-log-ingest-activated', parameters('dtConfigId'), 'managed-by', 'dynatrace', 'dt-environment', parameters('dtTenantId'))))]"
             },
             {
               "type": "Microsoft.EventHub/namespaces/eventhubs",
