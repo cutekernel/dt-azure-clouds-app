@@ -2213,17 +2213,48 @@ if (-not $SkipProducerConfiguration) {
         "--query", "[?name=='$eventSub'].name | [0]",
         "-o", "tsv"
     ) -AllowEmpty
-    $verb = if ($exists) { "update" } else { "create" }
-    Invoke-Az @(
-        "eventgrid", "event-subscription", $verb,
-        "--name", $eventSub,
-        "--source-resource-id", $subscriptionScope,
-        "--endpoint-type", "eventhub",
-        "--endpoint", $hubId,
-        "--event-delivery-schema", "cloudeventschemav1_0",
-        "--labels", "dt-environment=$EnvironmentId", "managed-by=dynatrace",
-        "-o", "none"
-    ) -AllowEmpty | Out-Null
+    # "az eventgrid event-subscription update" cannot change the delivery schema (only
+    # "create" accepts --event-delivery-schema). Update in place when the existing
+    # subscription already uses CloudEvents 1.0; otherwise recreate it.
+    $needsCreate = -not $exists
+    if ($exists) {
+        $currentSchema = Invoke-Az @(
+            "eventgrid", "event-subscription", "show",
+            "--name", $eventSub,
+            "--source-resource-id", $subscriptionScope,
+            "--query", "eventDeliverySchema",
+            "-o", "tsv"
+        ) -AllowEmpty
+        if ($currentSchema -ne "CloudEventSchemaV1_0") {
+            Write-Host "Event Grid subscription '$eventSub' uses schema '$currentSchema'; recreating it with CloudEvents 1.0." -ForegroundColor Yellow
+            Invoke-Az @("eventgrid", "event-subscription", "delete", "--name", $eventSub, "--source-resource-id", $subscriptionScope) -AllowEmpty | Out-Null
+            $needsCreate = $true
+        }
+    }
+
+    if ($needsCreate) {
+        Invoke-Az @(
+            "eventgrid", "event-subscription", "create",
+            "--name", $eventSub,
+            "--source-resource-id", $subscriptionScope,
+            "--endpoint-type", "eventhub",
+            "--endpoint", $hubId,
+            "--event-delivery-schema", "cloudeventschemav1_0",
+            "--labels", "dt-environment=$EnvironmentId", "managed-by=dynatrace",
+            "-o", "none"
+        ) -AllowEmpty | Out-Null
+    }
+    else {
+        Invoke-Az @(
+            "eventgrid", "event-subscription", "update",
+            "--name", $eventSub,
+            "--source-resource-id", $subscriptionScope,
+            "--endpoint-type", "eventhub",
+            "--endpoint", $hubId,
+            "--labels", "dt-environment=$EnvironmentId", "managed-by=dynatrace",
+            "-o", "none"
+        ) -AllowEmpty | Out-Null
+    }
 
     # Migrate fixed-name producers created by older script versions. They are
     # removed only if they point at THIS environment's Event Hubs; a legacy
