@@ -74,3 +74,5 @@ pwsh ./clouds_app_setup.ps1 -NonInteractive -Operation Delete `
 ## What "succeeded" means
 
 The script exits with an error unless validation passes: Activity Logs arrive in `dt-logs-evh` and lifecycle events arrive in `dt-events-evh` in the first selected region, and, when a Platform token was given, Dynatrace shows the logs and events. Other regions are deployed but not expected to show traffic. `-SkipValidation` skips these checks.
+
+![Successful run](docs/successful-run.png)
