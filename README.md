@@ -19,7 +19,7 @@ If you haven't set anything up yet, create the connection in the Dynatrace Cloud
 5. Select **I need a new app**.
 6. Click **Save and close**.
 
-Only then run the script, with no arguments, and answer the prompts:
+Only then run the script, with no arguments, and answer the prompts in the Azure Console by uploading both the arTemplate.jsonc and the clouds_app_setup.ps1:
 
 ```powershell
 pwsh ./clouds_app_setup.ps1
