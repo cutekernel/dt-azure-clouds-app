@@ -619,6 +619,22 @@ function Add-SuffixSupportToTemplate {
 
     # Use exactly the same suffix logic in deployment output.
     $Template.outputs.deployedNamespaces.copy.input = "[if(empty(parameters('evhnsSuffix')), format('evhns-dt-{0}-{1}', parameters('dtTenantId'), parameters('locations')[copyIndex()]), format('evhns-dt-{0}-{1}-{2}', parameters('dtTenantId'), parameters('locations')[copyIndex()], parameters('evhnsSuffix')))]"
+
+    # Guarantee the dt-environment tag no matter which armTemplate.jsonc version is on
+    # disk (script and template are often copied separately). Skipped when the template
+    # already sets it.
+    $tagFrom = "'managed-by', 'dynatrace')"
+    $tagTo = "'managed-by', 'dynatrace', 'dt-environment', parameters('dtTenantId'))"
+    foreach ($resource in @($Template.resources | Where-Object { $_.PSObject.Properties["copy"] -and $_.copy.name -eq "resourceGroups" })) {
+        if ($resource.PSObject.Properties["tags"] -and "$($resource.tags)" -notlike "*dt-environment*") {
+            $resource.tags = "$($resource.tags)".Replace($tagFrom, $tagTo)
+        }
+    }
+    foreach ($resource in @($nested.properties.template.resources)) {
+        if ($resource.type -eq "Microsoft.EventHub/namespaces" -and $resource.PSObject.Properties["tags"] -and "$($resource.tags)" -notlike "*dt-environment*") {
+            $resource.tags = "$($resource.tags)".Replace($tagFrom, $tagTo)
+        }
+    }
     return $Template
 }
 
@@ -2132,11 +2148,27 @@ $infra = for ($i=0; $i -lt $Locations.Count; $i++) {
         LogsHub=$logs.name; EventsHub=$events.name
         ManagedBy=$ns.tags.'managed-by'; ConfigId=$ns.tags.'dt-log-ingest-activated'; EnvironmentTag=$nsEnvTag
         DataReceiverRole=[bool]$role
+        RgEnvironmentTag=$rgEnvTag
+        ProvisioningState=$ns.provisioningState
+        Failed=@(
+            if ($ns.provisioningState -ne "Succeeded") { "namespace provisioningState is '$($ns.provisioningState)'" }
+            if ($logs.name -ne "dt-logs-evh") { "event hub dt-logs-evh missing" }
+            if ($events.name -ne "dt-events-evh") { "event hub dt-events-evh missing" }
+            if ($ns.tags.'managed-by' -ne "dynatrace") { "namespace tag managed-by is '$($ns.tags.'managed-by')', expected 'dynatrace'" }
+            if ($ns.tags.'dt-log-ingest-activated' -ne $MonitoringConfigurationId) { "namespace tag dt-log-ingest-activated is '$($ns.tags.'dt-log-ingest-activated')', expected '$MonitoringConfigurationId'" }
+            if ($rgEnvTag -ne $EnvironmentId) { "resource group $rg tag dt-environment is '$rgEnvTag', expected '$EnvironmentId'" }
+            if ($nsEnvTag -ne $EnvironmentId) { "namespace tag dt-environment is '$nsEnvTag', expected '$EnvironmentId'" }
+            if (-not [bool]$role) { "Azure Event Hubs Data Receiver is not assigned on $rg" }
+        )
         Valid=($ns.provisioningState -eq "Succeeded" -and $logs.name -eq "dt-logs-evh" -and $events.name -eq "dt-events-evh" -and $ns.tags.'managed-by' -eq "dynatrace" -and $ns.tags.'dt-log-ingest-activated' -eq $MonitoringConfigurationId -and $rgEnvTag -eq $EnvironmentId -and $nsEnvTag -eq $EnvironmentId -and [bool]$role)
     }
 }
-$infra | Format-Table Location,Namespace,LogsHub,EventsHub,DataReceiverRole,Valid -AutoSize
-if (@($infra | Where-Object {-not $_.Valid}).Count) { throw "One or more regional Event Hubs deployments failed infrastructure validation." }
+$infra | Format-Table Location,Namespace,LogsHub,EventsHub,DataReceiverRole,EnvironmentTag,RgEnvironmentTag,Valid -AutoSize
+$invalidInfra = @($infra | Where-Object {-not $_.Valid})
+if ($invalidInfra.Count) {
+    $reasons = foreach ($bad in $invalidInfra) { foreach ($reason in $bad.Failed) { "  - [$($bad.Location)] $reason" } }
+    throw ("One or more regional Event Hubs deployments failed infrastructure validation:`n" + ($reasons -join "`n"))
+}
 
 # -------------------- Consumer groups --------------------
 Write-Step "Creating dedicated Dynatrace consumer groups"
