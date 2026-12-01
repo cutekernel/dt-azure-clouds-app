@@ -10,7 +10,16 @@ Sets up and removes the Azure side of Dynatrace monitoring for one subscription:
 
 ## Setup
 
-Run with no arguments and answer the prompts:
+If you haven't set anything up yet, create the connection in the Dynatrace Clouds app first. The script reads this connection and stops if none exists.
+
+1. In the Clouds app, click **+ Create Connection**.
+2. Give the connection a name.
+3. Set the monitoring scope to **Subscription**.
+4. Set the authentication method to **Federated credential**.
+5. Select **I need a new app**.
+6. Click **Save and close**.
+
+Only then run the script, with no arguments, and answer the prompts:
 
 ```powershell
 pwsh ./clouds_app_setup.ps1
