@@ -1180,6 +1180,14 @@ function Select-DynatraceMonitoringConfiguration {
         throw "No Azure monitoring configurations were returned by Dynatrace. Create the Azure connection/monitoring configuration first, then rerun this script."
     }
 
+    if ($items.Count -eq 1) {
+        $only = $items[0]
+        $onlyDescription = if ([string]::IsNullOrWhiteSpace($only.value.description)) { "<no description>" } else { $only.value.description }
+        Write-Step "Dynatrace Azure monitoring configuration"
+        Write-Host "Only one configuration found, selecting it automatically: $onlyDescription ($($only.objectId))" -ForegroundColor Green
+        return $only
+    }
+
     Write-Step "Select Dynatrace Azure monitoring configuration"
     for ($i = 0; $i -lt $items.Count; $i++) {
         $description = $items[$i].value.description
