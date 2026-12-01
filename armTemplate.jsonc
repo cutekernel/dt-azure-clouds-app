@@ -1,0 +1,277 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2018-05-01/subscriptionDeploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "locations": {
+      "type": "array",
+      "metadata": {
+        "description": "List of Azure locations where Event Hub namespaces will be deployed"
+      }
+    },
+    "dtTenantId": {
+      "type": "string",
+      "metadata": {
+        "description": "Dynatrace tenant ID for resource naming"
+      }
+    },
+    "dtConfigId": {
+      "type": "string",
+      "metadata": {
+        "description": "Monitoring configuration ID for tagging and autodiscovery"
+      }
+    },
+    "dtMonitoringServicePrincipalId": {
+      "type": "string",
+      "metadata": {
+        "description": "Service principal Object ID for RBAC assignment."
+      }
+    },
+    "existingDataReceiverLocations": {
+      "type": "array",
+      "defaultValue": [],
+      "metadata": {
+        "description": "Locations whose resource group already has the Data Receiver role assigned to the service principal (under any assignment name). The role assignment is skipped there to avoid RoleAssignmentUpdateNotPermitted."
+      }
+    },
+    "skuName": {
+      "type": "string",
+      "defaultValue": "Standard",
+      "allowedValues": ["Basic", "Standard", "Premium"],
+      "metadata": {
+        "description": "Event Hub namespace SKU"
+      }
+    },
+    "skuCapacity": {
+      "type": "int",
+      "defaultValue": 1,
+      "minValue": 1,
+      "maxValue": 20,
+      "metadata": {
+        "description": "Minimum throughput units (baseline)"
+      }
+    },
+    "maximumThroughputUnits": {
+      "type": "int",
+      "defaultValue": 10,
+      "minValue": 1,
+      "maxValue": 40,
+      "metadata": {
+        "description": "Maximum throughput units for auto-inflate"
+      }
+    },
+    "evhLogsPartitionCount": {
+      "type": "int",
+      "defaultValue": 4,
+      "minValue": 1,
+      "maxValue": 32,
+      "metadata": {
+        "description": "Number of partitions for dt-logs-evh Event Hub (1 - 32)"
+      }
+    },
+    "evhLogsRetentionInDays": {
+      "type": "int",
+      "defaultValue": 1,
+      "minValue": 1,
+      "maxValue": 7,
+      "metadata": {
+        "description": "Message retention period in days for dt-logs-evh"
+      }
+    },
+    "evhEventsPartitionCount": {
+      "type": "int",
+      "defaultValue": 1,
+      "minValue": 1,
+      "maxValue": 2,
+      "metadata": {
+        "description": "Number of partitions for dt-events-evh Event Hub (1 or 2)"
+      }
+    },
+    "evhEventsRetentionInDays": {
+      "type": "int",
+      "defaultValue": 1,
+      "minValue": 1,
+      "maxValue": 7,
+      "metadata": {
+        "description": "Message retention period in days for dt-events-evh"
+      }
+    },
+    "tags": {
+      "type": "object",
+      "defaultValue": {},
+      "metadata": {
+        "description": "Additional custom tags"
+      }
+    }
+  },
+  "variables": {
+    "dataReceiverRoleId": "a638d3c7-ab3a-418d-83e6-5f17a39d4fde",
+    "isAutoInflateEnabled": "[equals(parameters('skuName'), 'Standard')]"
+  },
+  "resources": [
+    {
+      "copy": {
+        "name": "resourceGroups",
+        "count": "[length(parameters('locations'))]"
+      },
+      "type": "Microsoft.Resources/resourceGroups",
+      "apiVersion": "2021-04-01",
+      "name": "[format('rg-dt-{0}-{1}', parameters('dtTenantId'), parameters('locations')[copyIndex()])]",
+      "location": "[parameters('locations')[copyIndex()]]",
+      "tags": "[if(contains(parameters('tags'), 'Microsoft.Resources/resourceGroups'), union(parameters('tags')['Microsoft.Resources/resourceGroups'], createObject('managed-by', 'dynatrace')), union(parameters('tags'), createObject('managed-by', 'dynatrace')))]"
+    },
+    {
+      "copy": {
+        "name": "namespaceDeployments",
+        "count": "[length(parameters('locations'))]"
+      },
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2021-04-01",
+      "name": "[format('deploy-evhns-{0}', parameters('locations')[copyIndex()])]",
+      "resourceGroup": "[format('rg-dt-{0}-{1}', parameters('dtTenantId'), parameters('locations')[copyIndex()])]",
+      "dependsOn": [
+        "[subscriptionResourceId('Microsoft.Resources/resourceGroups', format('rg-dt-{0}-{1}', parameters('dtTenantId'), parameters('locations')[copyIndex()]))]"
+      ],
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "dtTenantId": { "type": "string" },
+            "location": { "type": "string" },
+            "dtConfigId": { "type": "string" },
+            "skuName": { "type": "string" },
+            "skuCapacity": { "type": "int" },
+            "isAutoInflateEnabled": { "type": "bool" },
+            "maximumThroughputUnits": { "type": "int" },
+            "evhLogsPartitionCount": { "type": "int" },
+            "evhEventsPartitionCount": { "type": "int" },
+            "evhLogsRetentionInDays": { "type": "int" },
+            "evhEventsRetentionInDays": { "type": "int" },
+            "tags": { "type": "object" }
+          },
+          "resources": [
+            {
+              "type": "Microsoft.EventHub/namespaces",
+              "apiVersion": "2021-11-01",
+              "name": "[format('evhns-dt-{0}-{1}', parameters('dtTenantId'), parameters('location'))]",
+              "location": "[parameters('location')]",
+              "sku": {
+                "name": "[parameters('skuName')]",
+                "tier": "[parameters('skuName')]",
+                "capacity": "[parameters('skuCapacity')]"
+              },
+              "properties": {
+                "isAutoInflateEnabled": "[parameters('isAutoInflateEnabled')]",
+                "maximumThroughputUnits": "[if(parameters('isAutoInflateEnabled'), parameters('maximumThroughputUnits'), null())]"
+              },
+              "tags": "[if(contains(parameters('tags'), 'Microsoft.EventHub/namespaces'), union(parameters('tags')['Microsoft.EventHub/namespaces'], createObject('dt-log-ingest-activated', parameters('dtConfigId'), 'managed-by', 'dynatrace')), union(parameters('tags'), createObject('dt-log-ingest-activated', parameters('dtConfigId'), 'managed-by', 'dynatrace')))]"
+            },
+            {
+              "type": "Microsoft.EventHub/namespaces/eventhubs",
+              "apiVersion": "2021-11-01",
+              "name": "[format('evhns-dt-{0}-{1}/dt-logs-evh', parameters('dtTenantId'), parameters('location'))]",
+              "dependsOn": [
+                "[resourceId('Microsoft.EventHub/namespaces', format('evhns-dt-{0}-{1}', parameters('dtTenantId'), parameters('location')))]"
+              ],
+              "properties": {
+                "messageRetentionInDays": "[parameters('evhLogsRetentionInDays')]",
+                "partitionCount": "[parameters('evhLogsPartitionCount')]"
+              }
+            },
+            {
+              "type": "Microsoft.EventHub/namespaces/eventhubs",
+              "apiVersion": "2021-11-01",
+              "name": "[format('evhns-dt-{0}-{1}/dt-events-evh', parameters('dtTenantId'), parameters('location'))]",
+              "dependsOn": [
+                "[resourceId('Microsoft.EventHub/namespaces', format('evhns-dt-{0}-{1}', parameters('dtTenantId'), parameters('location')))]"
+              ],
+              "properties": {
+                "messageRetentionInDays": "[parameters('evhEventsRetentionInDays')]",
+                "partitionCount": "[parameters('evhEventsPartitionCount')]"
+              }
+            }
+          ]
+        },
+        "parameters": {
+          "dtTenantId": { "value": "[parameters('dtTenantId')]" },
+          "location": { "value": "[parameters('locations')[copyIndex()]]" },
+          "dtConfigId": { "value": "[parameters('dtConfigId')]" },
+          "skuName": { "value": "[parameters('skuName')]" },
+          "skuCapacity": { "value": "[parameters('skuCapacity')]" },
+          "isAutoInflateEnabled": { "value": "[variables('isAutoInflateEnabled')]" },
+          "maximumThroughputUnits": { "value": "[parameters('maximumThroughputUnits')]" },
+          "evhLogsPartitionCount": { "value": "[parameters('evhLogsPartitionCount')]" },
+          "evhEventsPartitionCount": { "value": "[parameters('evhEventsPartitionCount')]" },
+          "evhLogsRetentionInDays": { "value": "[parameters('evhLogsRetentionInDays')]" },
+          "evhEventsRetentionInDays": { "value": "[parameters('evhEventsRetentionInDays')]" },
+          "tags": { "value": "[parameters('tags')]" }
+        }
+      }
+    },
+    {
+      "condition": "[not(contains(parameters('existingDataReceiverLocations'), parameters('locations')[copyIndex()]))]",
+      "copy": {
+        "name": "rbacAssignments",
+        "count": "[length(parameters('locations'))]"
+      },
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2021-04-01",
+      "name": "[format('deploy-rbac-{0}', parameters('locations')[copyIndex()])]",
+      "resourceGroup": "[format('rg-dt-{0}-{1}', parameters('dtTenantId'), parameters('locations')[copyIndex()])]",
+      "dependsOn": [
+        "[subscriptionResourceId('Microsoft.Resources/resourceGroups', format('rg-dt-{0}-{1}', parameters('dtTenantId'), parameters('locations')[copyIndex()]))]",
+        "[extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', subscription().subscriptionId, format('rg-dt-{0}-{1}', parameters('dtTenantId'), parameters('locations')[copyIndex()])), 'Microsoft.Resources/deployments', format('deploy-evhns-{0}', parameters('locations')[copyIndex()]))]"
+      ],
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "dtTenantId": { "type": "string" },
+            "location": { "type": "string" },
+            "dtMonitoringServicePrincipalId": { "type": "string" },
+            "dataReceiverRoleId": { "type": "string" }
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "name": "[guid(resourceGroup().id, parameters('dtMonitoringServicePrincipalId'), parameters('dataReceiverRoleId'))]",
+              "properties": {
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', parameters('dataReceiverRoleId'))]",
+                "principalId": "[parameters('dtMonitoringServicePrincipalId')]",
+                "principalType": "ServicePrincipal"
+              }
+            }
+          ]
+        },
+        "parameters": {
+          "dtTenantId": { "value": "[parameters('dtTenantId')]" },
+          "location": { "value": "[parameters('locations')[copyIndex()]]" },
+          "dtMonitoringServicePrincipalId": { "value": "[parameters('dtMonitoringServicePrincipalId')]" },
+          "dataReceiverRoleId": { "value": "[variables('dataReceiverRoleId')]" }
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "deployedNamespaces": {
+      "type": "array",
+      "copy": {
+        "count": "[length(parameters('locations'))]",
+        "input": "[format('evhns-dt-{0}-{1}', parameters('dtTenantId'), parameters('locations')[copyIndex()])]"
+      },
+      "metadata": {
+        "description": "Array of deployed Event Hub namespace names"
+      }
+    }
+  }
+}

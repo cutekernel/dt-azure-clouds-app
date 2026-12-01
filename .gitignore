@@ -1,0 +1,4 @@
+# Troubleshooting reports contain tenant, subscription, and application IDs.
+dynatrace-azure-onboarding-*.json
+old/
+.tmp-*.json
