@@ -2112,6 +2112,63 @@ foreach ($location in $Locations) {
     }
 }
 
+# Standard-tier Event Hubs cannot change partitionCount once the hub exists. A hub can
+# exist before the template writes it (for example Azure Monitor auto-creates a missing
+# hub with 4 partitions / 7 days as soon as a diagnostic setting delivers to it), and
+# ARM then fails with "PartitionCount can only be changed on a Dedicated Event Hub
+# cluster or Premium namespace". Adopt the partition count of any existing hub instead
+# of sending a conflicting value. Returns $true when a requested value was changed.
+function Get-ExistingHubPartitionCount {
+    param([Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$HubName)
+
+    $raw = Invoke-Az @("eventhubs","namespace","list","-g",$ResourceGroup,"--query","[].name","-o","tsv") -AllowEmpty -SoftFail
+    $names = if ($raw) { @($raw -split "\r?\n" | Where-Object { $_ }) } else { @() }
+    foreach ($name in $names) {
+        $count = Invoke-Az @("eventhubs","eventhub","show","-g",$ResourceGroup,"--namespace-name",$name,"-n",$HubName,"--query","partitionCount","-o","tsv") -AllowEmpty -SoftFail
+        $parsed = 0
+        if ($count -and [int]::TryParse($count.Trim(), [ref]$parsed)) { $parsed }
+    }
+}
+
+function Resolve-ExistingHubPartitionCounts {
+    $existingLogs = [System.Collections.Generic.List[int]]::new()
+    $existingEvents = [System.Collections.Generic.List[int]]::new()
+    foreach ($location in $Locations) {
+        $group = "rg-dt-$EnvironmentId-$location"
+        $groupPresent = Invoke-Az @("group","exists","--name",$group,"--subscription",$SubscriptionId,"-o","tsv")
+        if ($groupPresent -ne "true") { continue }
+        foreach ($count in @(Get-ExistingHubPartitionCount -ResourceGroup $group -HubName "dt-logs-evh")) { $existingLogs.Add([int]$count) }
+        foreach ($count in @(Get-ExistingHubPartitionCount -ResourceGroup $group -HubName "dt-events-evh")) { $existingEvents.Add([int]$count) }
+    }
+
+    $changed = $false
+    $logValues = @($existingLogs | Select-Object -Unique)
+    if ($logValues.Count -gt 1) {
+        throw "dt-logs-evh already exists with different partition counts ($($logValues -join ', ')) across locations, but one value is deployed to all locations. Run Delete for environment '$EnvironmentId' and then Setup again."
+    }
+    if ($logValues.Count -eq 1 -and $logValues[0] -ne $script:LogPartitions) {
+        Write-Warning "dt-logs-evh already exists with $($logValues[0]) partition(s). Standard-tier partition count cannot be changed, so $($logValues[0]) is kept instead of the requested $($script:LogPartitions). Run Delete and then Setup to recreate it with a different count."
+        $script:LogPartitions = $logValues[0]
+        $changed = $true
+    }
+
+    $eventValues = @($existingEvents | Select-Object -Unique)
+    if ($eventValues.Count -gt 1) {
+        throw "dt-events-evh already exists with different partition counts ($($eventValues -join ', ')) across locations, but one value is deployed to all locations. Run Delete for environment '$EnvironmentId' and then Setup again."
+    }
+    if ($eventValues.Count -eq 1 -and $eventValues[0] -ne $script:EventPartitions) {
+        if ($eventValues[0] -lt 1 -or $eventValues[0] -gt 2) {
+            throw "dt-events-evh already exists with $($eventValues[0]) partitions, but the template supports 1 or 2 and Standard-tier partition count cannot be changed. Run Delete for environment '$EnvironmentId' and then Setup again."
+        }
+        Write-Warning "dt-events-evh already exists with $($eventValues[0]) partition(s). Standard-tier partition count cannot be changed, so $($eventValues[0]) is kept instead of the requested $($script:EventPartitions)."
+        $script:EventPartitions = $eventValues[0]
+        $changed = $true
+    }
+    return $changed
+}
+
+[void](Resolve-ExistingHubPartitionCounts)
+
 $parameterDocument = @{
     '$schema'="https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#"
     contentVersion="1.0.0.0"
@@ -2137,7 +2194,20 @@ $parameterDocument | ConvertTo-Json -Depth 20 | Set-Content $parameterPath -Enco
 try {
     if (-not $SkipWhatIf) { Invoke-Az @("deployment","sub","what-if","--name",$deploymentName,"--location",$Locations[0],"--template-file",$tempTemplate,"--parameters","@$parameterPath","-o","none") -AllowEmpty | Out-Null }
     Write-Step "Deploying Event Hubs with the subscription-level ARM template"
-    $deployment = Invoke-Az @("deployment","sub","create","--name",$deploymentName,"--location",$Locations[0],"--template-file",$tempTemplate,"--parameters","@$parameterPath","-o","json") -Json
+    try {
+        $deployment = Invoke-Az @("deployment","sub","create","--name",$deploymentName,"--location",$Locations[0],"--template-file",$tempTemplate,"--parameters","@$parameterPath","-o","json") -Json
+    }
+    catch {
+        # A hub appeared between the pre-check and the template write. Adopt its
+        # partition count and retry once; anything else is a real failure.
+        if ($_.Exception.Message -notmatch 'PartitionCount can only be changed') { throw }
+        Write-Warning "Azure rejected the partition count because an Event Hub already exists. Re-reading existing hubs and retrying once."
+        if (-not (Resolve-ExistingHubPartitionCounts)) { throw }
+        $parameterDocument.parameters.evhLogsPartitionCount.value = $LogPartitions
+        $parameterDocument.parameters.evhEventsPartitionCount.value = $EventPartitions
+        $parameterDocument | ConvertTo-Json -Depth 20 | Set-Content $parameterPath -Encoding utf8
+        $deployment = Invoke-Az @("deployment","sub","create","--name",$deploymentName,"--location",$Locations[0],"--template-file",$tempTemplate,"--parameters","@$parameterPath","-o","json") -Json
+    }
 } finally {
     Remove-Item $tempTemplate,$parameterPath -Force -ErrorAction SilentlyContinue
 }
