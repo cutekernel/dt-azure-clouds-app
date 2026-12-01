@@ -1818,18 +1818,37 @@ $DynatraceEnvironmentHost = switch ($EnvironmentType) {
 Write-Host ""
 Write-Host "Dynatrace environment host : $DynatraceEnvironmentHost" -ForegroundColor Cyan
 Write-Host ""
+# "az account list-locations" also returns logical regions and staging entries such as
+# "West US (Stage)" (westusstage) that sit next to the real region and cannot host a
+# deployment (LocationNotAvailableForDeployment). Offer and accept only physical regions
+# that support Event Hubs namespaces.
+function Get-DeployableAzureLocations {
+    $physical = @(
+        Invoke-Az @(
+            "account","list-locations",
+            "--query","sort_by([?metadata.regionType=='Physical' && !ends_with(name,'stage') && !ends_with(name,'stg')].{Name:name,DisplayName:displayName}, &DisplayName)",
+            "-o","json"
+        ) -Json
+    )
+    $supported = Invoke-Az @(
+        "provider","show","-n","Microsoft.EventHub",
+        "--query","resourceTypes[?resourceType=='namespaces'].locations[] | []",
+        "-o","json"
+    ) -Json -SoftFail
+    if ($supported) {
+        $supportedNames = @($supported | ForEach-Object { "$_".ToLowerInvariant() })
+        $filtered = @($physical | Where-Object { $supportedNames -contains $_.DisplayName.ToLowerInvariant() })
+        if ($filtered.Count -gt 0) { return $filtered }
+    }
+    return $physical
+}
+
 if (-not $Locations -or $Locations.Count -eq 0) {
     if ($NonInteractive) { throw "At least one Azure location is required." }
 
     Write-Step "Select Azure location(s) available to this subscription"
 
-    $availableLocations = @(
-        Invoke-Az @(
-            "account","list-locations",
-            "--query","sort_by([].{Name:name,DisplayName:displayName}, &DisplayName)",
-            "-o","json"
-        ) -Json
-    )
+    $availableLocations = @(Get-DeployableAzureLocations)
 
     if ($availableLocations.Count -eq 0) {
         throw "Azure returned no locations for subscription $SubscriptionId."
@@ -1893,6 +1912,15 @@ if (-not $Locations -or $Locations.Count -eq 0) {
     )
 
     Write-Host "Selected Azure location(s): $($Locations -join ', ')" -ForegroundColor Green
+}
+else {
+    # -Locations was supplied: normalize and reject regions Azure cannot deploy to.
+    $Locations = @($Locations | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique)
+    $deployableNames = @(Get-DeployableAzureLocations | ForEach-Object { $_.Name })
+    $invalidLocations = @($Locations | Where-Object { $deployableNames -notcontains $_ })
+    if ($invalidLocations.Count -gt 0) {
+        throw "Not a deployable Azure region for Event Hubs: $($invalidLocations -join ', '). Use a region name such as westus, westus2 or eastus. Names ending in 'stage' or 'stg' are staging locations and cannot be used."
+    }
 }
 $configuredClientId = $ApplicationClientId
 if (-not $MonitoringConfigurationId) {
