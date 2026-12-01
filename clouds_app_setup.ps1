@@ -2378,7 +2378,8 @@ else {
     if ($DynatraceEnvironmentHost -and $token) {
         # Grail ingestion lags Azure, so poll rather than query once. Always allow
         # at least 5 minutes even if the Azure wait consumed the whole budget.
-        $dynatraceDeadline = [datetime]::Max($deadline, (Get-Date).AddMinutes(5))
+        $minimumDynatraceDeadline = (Get-Date).AddMinutes(5)
+        $dynatraceDeadline = if ($deadline -gt $minimumDynatraceDeadline) { $deadline } else { $minimumDynatraceDeadline }
 
         $logDql = "fetch logs, from: now()-30m | filter contains(toString(content), `"$validationId`") or contains(toString(azure.subscription.id), `"$SubscriptionId`") | limit 10"
         $logResult = Wait-DqlRecords -Query $logDql -HostName $DynatraceEnvironmentHost -Token $token -Deadline $dynatraceDeadline
