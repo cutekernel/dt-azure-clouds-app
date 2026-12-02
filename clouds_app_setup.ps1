@@ -2472,6 +2472,16 @@ if ($SkipValidation) {
     Add-ValidationCheck -Name "Validation" -Status SKIPPED -Detail "-SkipValidation was supplied"
 }
 else {
+    if (-not $NonInteractive) {
+        Write-Step "Enter these values in the Dynatrace wizard"
+        Write-Host "Open the Dynatrace Azure connection wizard and enter the identity created above:" -ForegroundColor Cyan
+        Write-Host "  Application (client) ID : $clientId" -ForegroundColor Yellow
+        Write-Host "  Directory (tenant) ID   : $($identity.TenantId)" -ForegroundColor Yellow
+        Write-Host "  Principal (object) ID   : $objectId" -ForegroundColor Yellow
+        Write-Host ""
+        Read-Host "Press Enter after the wizard is saved to continue"
+    }
+
     Write-Step "Generating traffic and validating metrics, logs, and events"
     $primary = $infra[0]
 
