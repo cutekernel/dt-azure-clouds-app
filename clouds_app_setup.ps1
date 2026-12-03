@@ -704,48 +704,36 @@ function Get-AzureResourceLogOptions {
         ) -Json
     )
 
-    $options = [System.Collections.Generic.List[object]]::new()
-    $skipped = [System.Collections.Generic.List[object]]::new()
+    # Global resources follow the first selected region. Every other resource is
+    # eligible only when that region has an Event Hub from this run.
+    $infrastructureByLocation = @{}
+    foreach ($item in $Infrastructure) {
+        if ([string]::IsNullOrWhiteSpace([string]$item.Location)) { continue }
+        $infrastructureByLocation[$item.Location.ToLowerInvariant()] = $item
+    }
     $primaryInfrastructure = $Infrastructure[0]
 
+    $options = [System.Collections.Generic.List[object]]::new()
+    $skipped = [System.Collections.Generic.List[object]]::new()
+    $inScope = [System.Collections.Generic.List[object]]::new()
+
     foreach ($resource in $resources) {
-        try {
-            $categoryResponse = Invoke-Az @(
-                "monitor", "diagnostic-settings", "categories", "list",
-                "--resource", $resource.Id,
-                "-o", "json"
-            ) -Json
-        }
-        catch {
-            $skipped.Add([pscustomobject]@{
-                ResourceId = $resource.Id
-                Name = $resource.Name
-                Type = $resource.Type
-                Location = $resource.Location
-                Reason = "Diagnostic categories unavailable"
-            })
-            continue
-        }
-
-        $logCategories = @(
-            $categoryResponse.value |
-                Where-Object { $_.categoryType -eq "Logs" } |
-                Select-Object -ExpandProperty name -Unique
-        )
-
-        if ($logCategories.Count -eq 0) { continue }
-
         $resourceLocation = [string]$resource.Location
-        $target = $null
-
-        if ([string]::IsNullOrWhiteSpace($resourceLocation) -or $resourceLocation -eq "global") {
-            $target = $primaryInfrastructure
+        $locationKey = if ([string]::IsNullOrWhiteSpace($resourceLocation) -or $resourceLocation -eq "global") {
+            "global"
         }
         else {
-            $target = @(
-                $Infrastructure |
-                    Where-Object { $_.Location -eq $resourceLocation }
-            ) | Select-Object -First 1
+            $resourceLocation.ToLowerInvariant()
+        }
+
+        $target = if ($locationKey -eq "global") {
+            $primaryInfrastructure
+        }
+        elseif ($infrastructureByLocation.ContainsKey($locationKey)) {
+            $infrastructureByLocation[$locationKey]
+        }
+        else {
+            $null
         }
 
         if (-not $target) {
@@ -759,20 +747,154 @@ function Get-AzureResourceLogOptions {
             continue
         }
 
-        foreach ($category in $logCategories) {
+        $inScope.Add([pscustomobject]@{
+            Id = [string]$resource.Id
+            Name = [string]$resource.Name
+            Type = [string]$resource.Type
+            Location = $resourceLocation
+            LocationKey = $locationKey
+            Target = $target
+        })
+    }
+
+    # Log categories belong to the resource type in a region. One successful
+    # sample covers every instance of that type. The calls go straight to ARM
+    # with one token: a new az process per type is most of the wait, and
+    # Invoke-Az would also rewrite the onboarding report on every call.
+    $samples = @(
+        $inScope | Group-Object Type, LocationKey | ForEach-Object {
+            $members = @($_.Group)
+            [pscustomobject]@{
+                Type = [string]$members[0].Type
+                LocationKey = [string]$members[0].LocationKey
+                SampleIds = @($members | Select-Object -First 3 -ExpandProperty Id)
+            }
+        }
+    )
+
+    Write-Host "Checking log categories for $($samples.Count) resource types ($($inScope.Count) resources in the selected regions)..." -ForegroundColor Cyan
+
+    $probeByKey = @{}
+    if ($samples.Count -gt 0) {
+        $tokenJson = & az account get-access-token --resource https://management.azure.com --subscription $SubscriptionId -o json 2>$null | Out-String
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($tokenJson)) {
+            throw "Could not get an Azure Resource Manager token for diagnostic category discovery. Run az login and rerun."
+        }
+        $accessToken = ($tokenJson | ConvertFrom-Json).accessToken
+        if ([string]::IsNullOrWhiteSpace([string]$accessToken)) {
+            throw "Azure Resource Manager token was empty. Run az login and rerun."
+        }
+
+        try {
+            $probes = @(
+                $samples | ForEach-Object -ThrottleLimit 8 -Parallel {
+                    $ProgressPreference = "SilentlyContinue"
+                    $sample = $_
+                    $headers = @{ Authorization = "Bearer $($using:accessToken)"; Accept = "application/json" }
+                    $categories = @()
+                    $ok = $false
+                    $authFailed = $false
+
+                    foreach ($sampleId in @($sample.SampleIds)) {
+                        $resourceId = [string]$sampleId
+                        if (-not $resourceId.StartsWith("/")) { $resourceId = "/$resourceId" }
+                        $uri = "https://management.azure.com$resourceId/providers/microsoft.insights/diagnosticSettingsCategories?api-version=2017-05-01-preview"
+
+                        for ($attempt = 1; $attempt -le 4; $attempt++) {
+                            try {
+                                $parsed = Invoke-RestMethod -Method Get -Uri $uri -Headers $headers -TimeoutSec 30
+                                $ok = $true
+                                # ARM nests categoryType under properties. The Azure CLI
+                                # flattens it, so accept either shape.
+                                $categories = @(
+                                    @($parsed.value) |
+                                        Where-Object {
+                                            $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.name) -and (
+                                                $_.categoryType -eq "Logs" -or $_.properties.categoryType -eq "Logs"
+                                            )
+                                        } |
+                                        ForEach-Object { [string]$_.name } |
+                                        Select-Object -Unique
+                                )
+                                break
+                            }
+                            catch {
+                                $status = 0
+                                $response = $_.Exception.Response
+                                if ($response -and $response.StatusCode) { $status = [int]$response.StatusCode }
+                                if ($status -eq 401 -or $status -eq 403) {
+                                    $authFailed = $true
+                                    break
+                                }
+                                if (($status -eq 429 -or $status -eq 503) -and $attempt -lt 4) {
+                                    Start-Sleep -Seconds ([Math]::Min(8, [int][Math]::Pow(2, $attempt)))
+                                    continue
+                                }
+                                break
+                            }
+                        }
+
+                        if ($ok -or $authFailed) { break }
+                    }
+
+                    [pscustomobject]@{
+                        Type = [string]$sample.Type
+                        LocationKey = [string]$sample.LocationKey
+                        Ok = $ok
+                        AuthFailed = $authFailed
+                        Categories = ($categories -join "`n")
+                    }
+                }
+            )
+        }
+        finally {
+            $accessToken = $null
+        }
+
+        $denied = @($probes | Where-Object { $_.AuthFailed } | Select-Object -First 1)
+        if ($denied.Count -gt 0) {
+            throw "Azure denied diagnostic category reads for resource type '$($denied[0].Type)'. The signed-in user needs permission to read Microsoft.Insights/diagnosticSettingsCategories on this subscription."
+        }
+
+        foreach ($probe in $probes) {
+            $probeByKey["$($probe.Type)|$($probe.LocationKey)"] = $probe
+        }
+    }
+
+    foreach ($resource in $inScope) {
+        $probe = $probeByKey["$($resource.Type)|$($resource.LocationKey)"]
+        $categoryNames = @()
+        if ($probe -and $probe.Ok -and -not [string]::IsNullOrWhiteSpace([string]$probe.Categories)) {
+            $categoryNames = @(([string]$probe.Categories) -split "`n" | Where-Object { $_ })
+        }
+
+        if (-not $probe -or -not $probe.Ok) {
+            $skipped.Add([pscustomobject]@{
+                ResourceId = $resource.Id
+                Name = $resource.Name
+                Type = $resource.Type
+                Location = $resource.Location
+                Reason = "Diagnostic categories unavailable"
+            })
+            continue
+        }
+
+        foreach ($category in $categoryNames) {
             $options.Add([pscustomobject]@{
                 ResourceId = $resource.Id
                 ResourceName = $resource.Name
                 ResourceType = $resource.Type
-                ResourceLocation = $resourceLocation
+                ResourceLocation = $resource.Location
                 Category = $category
-                TargetResourceGroup = $target.ResourceGroup
-                TargetNamespace = $target.Namespace
-                TargetNamespaceId = $target.NamespaceId
-                TargetLocation = $target.Location
+                TargetResourceGroup = $resource.Target.ResourceGroup
+                TargetNamespace = $resource.Target.Namespace
+                TargetNamespaceId = $resource.Target.NamespaceId
+                TargetLocation = $resource.Target.Location
             })
         }
     }
+
+    Write-Host "Found $($options.Count) resource log categories across $($samples.Count) resource types." -ForegroundColor Green
 
     return [pscustomobject]@{
         Options = @($options)
@@ -788,15 +910,23 @@ function Select-AzureResourceLogOptions {
         return @()
     }
 
+    $groups = @(
+        $Options |
+            Group-Object ResourceType, Category, ResourceLocation, TargetNamespace |
+            Sort-Object { $_.Group[0].ResourceType }, { $_.Group[0].ResourceLocation }, { $_.Group[0].Category }
+    )
+
     Write-Step "Select Azure resource logs to enable"
-    Write-Host "Each line represents one resource log category. Select only the categories you want to send to Dynatrace." -ForegroundColor Cyan
+    Write-Host "Each line is one log category applied to every resource of that type in that region." -ForegroundColor Cyan
     Write-Host "Examples: 1   1,4,7   2-5   1,3-5   A=all   N=none" -ForegroundColor DarkGray
     Write-Host ""
 
-    for ($i = 0; $i -lt $Options.Count; $i++) {
-        $item = $Options[$i]
+    for ($i = 0; $i -lt $groups.Count; $i++) {
+        $item = $groups[$i].Group[0]
+        $resourceCount = @($groups[$i].Group).Count
         $locationLabel = if ([string]::IsNullOrWhiteSpace($item.ResourceLocation)) { "global" } else { $item.ResourceLocation }
-        Write-Host ("[{0,3}] {1} | {2} | {3} | {4}" -f ($i + 1), $item.ResourceName, $item.ResourceType, $locationLabel, $item.Category)
+        $resourceLabel = if ($resourceCount -eq 1) { "1 resource" } else { "$resourceCount resources" }
+        Write-Host ("[{0,3}] {1} | {2} | {3} | {4}" -f ($i + 1), $item.ResourceType, $item.Category, $locationLabel, $resourceLabel)
     }
 
     do {
@@ -810,7 +940,7 @@ function Select-AzureResourceLogOptions {
             if ($part -match '^(\d+)-(\d+)$') {
                 $start = [int]$Matches[1]
                 $end = [int]$Matches[2]
-                if ($start -lt 1 -or $end -gt $Options.Count -or $start -gt $end) {
+                if ($start -lt 1 -or $end -gt $groups.Count -or $start -gt $end) {
                     $valid = $false
                     break
                 }
@@ -818,7 +948,7 @@ function Select-AzureResourceLogOptions {
             }
             elseif ($part -match '^\d+$') {
                 $number = [int]$part
-                if ($number -lt 1 -or $number -gt $Options.Count) {
+                if ($number -lt 1 -or $number -gt $groups.Count) {
                     $valid = $false
                     break
                 }
@@ -834,7 +964,7 @@ function Select-AzureResourceLogOptions {
             return @(
                 $indexes |
                     Select-Object -Unique |
-                    ForEach-Object { $Options[$_] }
+                    ForEach-Object { $groups[$_].Group }
             )
         }
 
