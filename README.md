@@ -5,8 +5,33 @@ Sets up and removes the Azure side of Dynatrace monitoring for one subscription:
 ## Requirements
 
 - PowerShell 7 (`pwsh`) and Azure CLI 2.40 or later, signed in with `az login`.
-- A Dynatrace Azure monitoring configuration created beforehand, plus a Platform token with Settings and Extensions permissions.
+- A Dynatrace Azure monitoring configuration created beforehand.
 - The issuer, subject, and audience from the Dynatrace Azure connection wizard.
+
+## Permissions
+
+These are the rights of the signed-in user. The script separately grants the Dynatrace app Monitoring Reader on the subscription and Azure Event Hubs Data Receiver on each `rg-dt-*` resource group.
+
+**Platform token.** Create a Dynatrace platform token with these scopes:
+
+| Scope | Used for |
+|---|---|
+| `extensions:configurations:read` | List the Azure monitoring configuration |
+| `storage:buckets:read` | Run the Grail validation queries |
+| `storage:logs:read` | Confirm Azure logs arrived |
+| `storage:events:read` | Confirm lifecycle events arrived |
+
+Add `storage:metrics:read` when `-MetricVerificationDql` queries metrics.
+
+**Azure roles.** Owner on the subscription. That covers resource-provider registration, the subscription deployment, Event Hubs, diagnostic settings, the Event Grid subscription, and creating and deleting role assignments.
+
+Contributor on the subscription together with User Access Administrator on the subscription covers the same work. Both are required: role assignment create and delete belong to User Access Administrator, and the deployment stops without them.
+
+**Entra ID role.** Cloud Application Administrator or Application Administrator. Either role lets the script create or reuse the app registration, create its service principal, and write the federated credential.
+
+Application Developer is enough only when this run creates the app and that user becomes its owner. Searching every app in the tenant, or writing a federated credential on an app someone else owns, needs Cloud Application Administrator or Application Administrator.
+
+Delete uses the same Azure roles. The Entra app and its federated credential stay in place.
 
 ## Setup
 
