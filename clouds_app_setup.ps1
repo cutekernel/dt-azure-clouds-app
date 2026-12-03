@@ -4,8 +4,9 @@
   Universal Azure-side onboarding for Dynatrace Clouds.
 
 .DESCRIPTION
-  Prompts to set up or delete Dynatrace Azure monitoring. Setup performs the
-  following with no environment-specific values embedded:
+  Prompts to set up Dynatrace Azure monitoring, delete it, or select resource
+  log categories again for an environment that is already onboarded. Setup
+  performs the following with no environment-specific values embedded:
     1. Selects an Azure subscription and creates/reuses an Entra application.
     2. Creates/reuses its service principal and optionally configures the
        Dynatrace-generated federated credential.
@@ -32,7 +33,7 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet("Setup", "Delete")]
+    [ValidateSet("Setup", "Delete", "ResourceLogs")]
     [string]$Operation,
     [string]$SubscriptionId,
     [string]$AppName = "dynatrace-cloud-monitoring",
@@ -685,6 +686,71 @@ function Read-MultiSelectIndexes {
     } until ($valid -and $indexes.Count -gt 0)
 
     return @($indexes | Select-Object -Unique)
+}
+
+function Get-ExistingEnvironmentInfrastructure {
+    # Event Hubs created by Setup for this environment. Resource-log selection
+    # reuses them and does not deploy anything.
+    param(
+        [Parameter(Mandatory)][string]$SubscriptionId,
+        [Parameter(Mandatory)][string]$EnvironmentId
+    )
+
+    $resourceGroupPrefix = "rg-dt-$EnvironmentId-"
+    $groups = @(
+        Invoke-Az @("group", "list", "--subscription", $SubscriptionId, "-o", "json") -Json |
+            Where-Object {
+                $managedBy = if ($_.tags -and $_.tags.PSObject.Properties["managed-by"]) { $_.tags.'managed-by' } else { $null }
+                $_.name.StartsWith($resourceGroupPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and $managedBy -eq "dynatrace"
+            }
+    )
+
+    $infra = [System.Collections.Generic.List[object]]::new()
+    foreach ($group in $groups) {
+        $namespaces = @(
+            Invoke-Az @(
+                "eventhubs", "namespace", "list",
+                "--resource-group", $group.name,
+                "--subscription", $SubscriptionId,
+                "-o", "json"
+            ) -Json -AllowEmpty
+        )
+        foreach ($ns in $namespaces) {
+            if (-not $ns -or [string]::IsNullOrWhiteSpace([string]$ns.name)) { continue }
+            $envTag = if ($ns.tags -and $ns.tags.PSObject.Properties["dt-environment"]) { [string]$ns.tags.'dt-environment' } else { $null }
+            if ($envTag -and ($envTag -ne $EnvironmentId)) { continue }
+
+            $logsHub = Invoke-Az @(
+                "eventhubs", "eventhub", "show",
+                "--resource-group", $group.name,
+                "--namespace-name", $ns.name,
+                "--name", "dt-logs-evh",
+                "--query", "name",
+                "-o", "tsv"
+            ) -AllowEmpty -SoftFail
+            if ([string]$logsHub -ne "dt-logs-evh") {
+                Write-Warning "Skipping namespace '$($ns.name)' in '$($group.name)' because dt-logs-evh is not present."
+                continue
+            }
+
+            $infra.Add([pscustomobject]@{
+                Location = [string]$ns.location
+                ResourceGroup = [string]$group.name
+                Namespace = [string]$ns.name
+                NamespaceId = [string]$ns.id
+            })
+        }
+    }
+
+    $duplicates = @(
+        $infra | Group-Object { $_.Location.ToLowerInvariant() } | Where-Object { $_.Count -gt 1 }
+    )
+    if ($duplicates.Count -gt 0) {
+        $detail = ($duplicates | ForEach-Object { "$($_.Name): $($_.Group.Namespace -join ', ')" }) -join "; "
+        throw "More than one Event Hubs namespace was found for the same region ($detail). Resource logs can be sent to only one namespace per region."
+    }
+
+    return @($infra)
 }
 
 function Get-AzureResourceLogOptions {
@@ -1435,17 +1501,26 @@ function Get-NamespaceMetric([string]$ResourceId, [string]$Metric, [string]$Enti
 
 # -------------------- Inputs and prerequisites --------------------
 if (-not $Operation) {
-    if ($NonInteractive) { throw "Operation (Setup or Delete) is required in non-interactive mode." }
+    if ($NonInteractive) { throw "Operation (Setup, Delete, or ResourceLogs) is required in non-interactive mode." }
     Write-Host "[1] Set up Dynatrace monitoring"
     Write-Host "[2] Delete Dynatrace monitoring"
+    Write-Host "[3] Select resource log categories"
     do {
         $operationSelection = (Read-Host "Operation selection").Trim()
-        $validOperation = $operationSelection -in @("1", "2")
-        if (-not $validOperation) { Write-Warning "Enter 1 to set up or 2 to delete monitoring." }
+        $validOperation = $operationSelection -in @("1", "2", "3")
+        if (-not $validOperation) { Write-Warning "Enter 1 to set up, 2 to delete, or 3 to select resource log categories." }
     } until ($validOperation)
-    $Operation = if ($operationSelection -eq "1") { "Setup" } else { "Delete" }
+    $Operation = switch ($operationSelection) {
+        "1" { "Setup" }
+        "2" { "Delete" }
+        "3" { "ResourceLogs" }
+    }
 }
 $script:DeploymentReport.Operation = $Operation
+
+if ($Operation -eq "ResourceLogs" -and $NonInteractive) {
+    throw "Operation ResourceLogs runs only from the interactive menu. Category selection cannot be supplied with -NonInteractive."
+}
 
 Write-Step "Collecting universal deployment inputs"
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) { throw "Azure CLI 2.40 or later is required." }
@@ -1933,6 +2008,65 @@ if ($Operation -eq "Delete") {
     Save-DeploymentReport
     $deletionReport | Format-List
     Write-Host "Deletion completed. Report: $script:ReportPath" -ForegroundColor Green
+    return
+}
+
+if ($Operation -eq "ResourceLogs") {
+    $EnvironmentId = Read-Required "Dynatrace environment ID used during setup (example: abc12345)" $EnvironmentId
+    Assert-EnvironmentId $EnvironmentId
+    $script:DeploymentReport.SubscriptionId = $SubscriptionId
+    $script:DeploymentReport.EnvironmentId = $EnvironmentId
+
+    Write-Host ""
+    Write-Host "This only updates resource-log diagnostic settings for environment '$EnvironmentId'." -ForegroundColor Cyan
+    Write-Host "Activity Logs, Event Grid, the Entra app, and Event Hubs are left as they are." -ForegroundColor Cyan
+    Write-Host "A resource you do not select keeps the categories it already forwards." -ForegroundColor Cyan
+    Write-Host "A resource you select is set to only the categories you pick this time." -ForegroundColor Cyan
+    Write-Host ""
+
+    Write-Step "Discovering existing Event Hubs for this environment"
+    $infra = @(Get-ExistingEnvironmentInfrastructure -SubscriptionId $SubscriptionId -EnvironmentId $EnvironmentId)
+    if ($infra.Count -eq 0) {
+        throw "No Event Hubs for environment '$EnvironmentId' were found in subscription '$SubscriptionId'. Run Setup before selecting resource logs."
+    }
+    $infra | Format-Table Location, ResourceGroup, Namespace -AutoSize
+
+    $resourceLogDiscovery = Get-AzureResourceLogOptions `
+        -SubscriptionId $SubscriptionId `
+        -Infrastructure $infra
+    $selectedResourceLogOptions = @(Select-AzureResourceLogOptions -Options $resourceLogDiscovery.Options)
+    $resourceLogResults = @(
+        Enable-SelectedAzureResourceLogs `
+            -SelectedOptions $selectedResourceLogOptions `
+            -EnvironmentId $EnvironmentId
+    )
+
+    if ($resourceLogResults.Count -gt 0) {
+        $resourceLogResults |
+            Format-Table ResourceName, ResourceType, Location, Categories, EventHubNamespace, Status -AutoSize
+    }
+    else {
+        Write-Host "No resource log categories were changed." -ForegroundColor Green
+    }
+
+    $failedResourceLogs = @($resourceLogResults | Where-Object { $_.Status -eq "Failed" })
+    $script:DeploymentReport.Outputs.ResourceLogInfrastructure = @($infra)
+    $script:DeploymentReport.Outputs.ResourceLogOptionsDiscovered = @($resourceLogDiscovery.Options)
+    $script:DeploymentReport.Outputs.ResourceLogResourcesSkipped = @($resourceLogDiscovery.Skipped)
+    $script:DeploymentReport.Outputs.ResourceLogForwarding = @($resourceLogResults)
+    $script:DeploymentReport.CompletedUtc = (Get-Date).ToUniversalTime().ToString("o")
+
+    if ($failedResourceLogs.Count -gt 0) {
+        $script:DeploymentReport.DeploymentStatus = "FAILED"
+        Complete-CurrentStep -Status "FAILED" -Message "$($failedResourceLogs.Count) resource log setting(s) failed."
+        Save-DeploymentReport
+        throw "$($failedResourceLogs.Count) resource log setting(s) failed. Report: $script:ReportPath"
+    }
+
+    $script:DeploymentReport.DeploymentStatus = "SUCCEEDED"
+    Complete-CurrentStep -Status "COMPLETED"
+    Save-DeploymentReport
+    Write-Host "Resource log selection completed. Report: $script:ReportPath" -ForegroundColor Green
     return
 }
 

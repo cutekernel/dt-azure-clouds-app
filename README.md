@@ -50,7 +50,15 @@ Only then run the script, with no arguments, and answer the prompts in the Azure
 pwsh ./clouds_app_setup.ps1
 ```
 
-The prompts are: operation, subscription, environment type (`PROD` or `DEV`), environment ID, locations, the monitoring configuration (picked from Dynatrace), Event Hubs sizing, the Entra app to create or reuse, and the federated credential values. It then asks which resource log categories to forward.
+The opening menu is:
+
+1. Set up Dynatrace monitoring
+2. Delete Dynatrace monitoring
+3. Select resource log categories
+
+Setup then prompts for the subscription, environment type (`PROD` or `DEV`), environment ID, locations, the monitoring configuration (picked from Dynatrace), Event Hubs sizing, the Entra app to create or reuse, and the federated credential values. It then asks which resource log categories to forward.
+
+Option 3 is for an environment that is already onboarded. It asks for the subscription and the environment ID, finds that environment's Event Hubs, and shows the same category menu. It does not create an app, deploy Event Hubs, or change the Activity Log setting. A resource you leave unselected keeps its current categories. A resource you select is set to only the categories you pick. This option is interactive only.
 
 `PROD` uses `<id>.apps.dynatrace.com`. `DEV` uses `<id>.sprint.apps.dynatracelabs.com`.
 
